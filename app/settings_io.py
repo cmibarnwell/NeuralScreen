@@ -27,15 +27,92 @@ from capture import devicename_for_output_idx, list_adapters, list_monitors
 from i18n import STRINGS as UI_STRINGS
 # The work caps are the worker's contract, not a setting: the same two
 # numbers size the shared motion buffer in the SHMI handshake.
-from protocol import FG_MULTIPLIER_MAX, WORK_MAX_H, WORK_MAX_W  # noqa: F401
+from protocol import (FG_MULTIPLIER_MAX, WORK_AREA_DEFAULT_MPIX, WORK_DIM_DEFAULT,
+                      WORK_DIM_HARD_MAX, WORK_MAX_H, WORK_MAX_W)  # noqa: F401
 from winapi import list_capturable_windows, window_frame_rect
 from resolution_limits import safe_processing_size
 
 
+def work_envelope(cfg: dict | None) -> tuple[int, int]:
+    """(per-dimension cap, total-pixel cap) a work size is held inside.
+
+    The defaults are the wall-map envelope of 2026-12-15 (card t_fca90348):
+    on an Ada card with the bundled 310.8.0 runtime, feature 18 created AND
+    evaluated cleanly at every size up to 7680x2160 - the old fixed
+    2560x1440 pair was a conservative guess, and its uniform clamp stranded
+    32:9 displays at 2560x720 (a third of the width, two thirds of the
+    height budget wasted). config.json widens or tightens per machine.
+    """
+    cfg = cfg or {}
+    try:
+        dim = int(cfg.get("work_dim_max", WORK_DIM_DEFAULT))
+    except (TypeError, ValueError, OverflowError):
+        dim = WORK_DIM_DEFAULT
+    dim = max(256, min(WORK_DIM_HARD_MAX, dim))
+    try:
+        area_mpix = float(cfg.get("work_area_mpix", WORK_AREA_DEFAULT_MPIX))
+    except (TypeError, ValueError, OverflowError):
+        area_mpix = WORK_AREA_DEFAULT_MPIX
+    if area_mpix != area_mpix or area_mpix in (float("inf"), float("-inf")):
+        area_mpix = WORK_AREA_DEFAULT_MPIX
+    area_mpix = max(WORK_MAX_W * WORK_MAX_H / 1e6, min(64.0, area_mpix))
+    return dim, int(area_mpix * 1e6)
+
+
+def parse_work_size(text, width: int, height: int) -> tuple[int, int] | None:
+    """A raw "WxH" override -> an even size inside the frame and hard ceiling.
+
+    The ladder can never strand a user: whatever the envelope says, an
+    explicit "3840x1080" in config.json is honoured as long as it is a real
+    size (never above the frame it came from) and inside the hard ceiling.
+    None for anything unparsable - the caller keeps the slider's size.
+    """
+    if not text:
+        return None
+    s = str(text).strip().lower().replace("*", "x")
+    if "x" not in s:
+        return None
+    head, _, tail = s.partition("x")
+    try:
+        w, h = int(head.strip()), int(tail.strip())
+    except ValueError:
+        return None
+    if w < 64 or h < 64 or w > WORK_DIM_HARD_MAX or h > WORK_DIM_HARD_MAX:
+        return None
+    w = min(w, max(64, int(width) // 2 * 2))
+    h = min(h, max(64, int(height) // 2 * 2))
+    return w, h
+
+
+def work_pixel_budget(cfg: dict | None,
+                      frame_w: int = 0, frame_h: int = 0) -> int:
+    """The largest motion region any setting can ask for, in pixels.
+
+    SharedFrameBuffer sizes its motion region ONCE per process, so it has to
+    cover the biggest work size the config can produce: the envelope budget,
+    or the raw pin when one is set (a pinned size outranks the envelope by
+    design - the budget has to follow the user, not the other way round).
+    """
+    cfg = cfg or {}
+    dim, area = work_envelope(cfg)
+    budget = min(area, dim * dim)
+    raw = parse_work_size(cfg.get("work_size"),
+                          frame_w or WORK_DIM_HARD_MAX,
+                          frame_h or WORK_DIM_HARD_MAX)
+    if raw is not None:
+        budget = max(budget, raw[0] * raw[1])
+    return budget
+
+
 def _work_size(width: int, height: int, scale: float,
-               nr_passes: int = 1) -> tuple[int, int]:
-    """The NGX work resolution: scale of full, but no larger than
-    WORK_MAX_W/H (NGX goes silent at 4K - the limit verified in isolation).
+               nr_passes: int = 1, cfg: dict | None = None) -> tuple[int, int]:
+    """The NGX work resolution: scale of full, held inside the envelope.
+
+    The envelope (work_envelope) replaces the old fixed 2560x1440 pair: the
+    wall-map of 2026-12-15 measured feature 18 creating and evaluating
+    cleanly at every size up to 7680x2160 on an Ada card with the bundled
+    runtime. A raw "work_size" in the config pins the exact size instead of
+    the slider's, so the ladder can never strand anyone.
 
     Two rules that come from being bitten:
 
@@ -48,17 +125,22 @@ def _work_size(width: int, height: int, scale: float,
     And a downscale rounds DOWN, never up: the work resolution must never
     exceed the frame it came from.
     """
-    if scale >= 1.0:
+    raw = parse_work_size((cfg or {}).get("work_size"), width, height)
+    if raw is not None:
+        w, h = raw
+    elif scale >= 1.0:
         w, h = int(width), int(height)
     else:
         w = max(64, int(width * scale) // 2 * 2)
         h = max(64, int(height * scale) // 2 * 2)
     w, h = safe_processing_size(int(width), int(height),
                                 min(w, int(width)), min(h, int(height)))
-    if w > WORK_MAX_W or h > WORK_MAX_H:
-        k = min(WORK_MAX_W / w, WORK_MAX_H / h)
-        w = max(64, int(w * k) // 2 * 2)
-        h = max(64, int(h * k) // 2 * 2)
+    if raw is None:
+        dim, area = work_envelope(cfg)
+        if w > dim or h > dim or w * h > area:
+            k = min(dim / w, dim / h, (area / (w * h)) ** 0.5)
+            w = max(64, int(w * k) // 2 * 2)
+            h = max(64, int(h * k) // 2 * 2)
     # The cascade needs a work size that DIFFERS from the frame. Its passes
     # ping-pong between two work-resolution scratch buffers and land in the
     # one the residual composite reads, and none of that exists at 1:1: the
@@ -648,6 +730,31 @@ def _validate_config(cfg: dict) -> dict:
     if scale != scale or scale in (float("inf"), float("-inf")):
         scale = 1.0
     cfg["work_scale"] = min(WORK_SCALE_MAX, max(WORK_SCALE_MIN, scale))
+    # The work envelope and the raw pin (card t_fca90348): validated here so
+    # a hostile config.json cannot smuggle a size past the hard ceiling; the
+    # frame clamping happens in _work_size, where the frame is known.
+    for key, cast, lo, hi in (("work_dim_max", int, 256, WORK_DIM_HARD_MAX),
+                              ("work_area_mpix", float,
+                               WORK_MAX_W * WORK_MAX_H / 1e6, 64.0)):
+        if cfg.get(key) in (None, ""):
+            continue
+        try:
+            value = cast(cfg[key])
+            if value != value or value in (float("inf"), float("-inf")):
+                raise ValueError("not finite")
+        except (TypeError, ValueError, OverflowError):
+            print(f"[main] config.json: {key} {cfg[key]!r} is not a finite "
+                  f"number; using the default", file=sys.stderr)
+            cfg.pop(key, None)
+            continue
+        cfg[key] = max(lo, min(hi, value))
+    ws = cfg.get("work_size")
+    if ws not in (None, ""):
+        if parse_work_size(ws, WORK_DIM_HARD_MAX, WORK_DIM_HARD_MAX) is None:
+            print(f"[main] config.json: work_size {ws!r} is not a WxH size "
+                  f"inside {WORK_DIM_HARD_MAX} px; ignoring it (the slider "
+                  f"rules)", file=sys.stderr)
+            cfg.pop("work_size", None)
     # lang: the language of the HUD/alerts/menu (en/ru, DEFAULT_LANG by default)
     lang = str(cfg.get("lang", DEFAULT_LANG))
     if lang not in UI_STRINGS:
@@ -1348,13 +1455,20 @@ def _index_list(value) -> list:
 
 
 def work_scale_cap(st) -> float:
-    """The scale above which the work size just hits the NGX cap.
+    """The scale above which the work size just hits the envelope edge.
 
     Rounded down to the slider's own step so the value is reachable:
-    a cap the slider cannot land on exactly would leave the top of the
-    range doing nothing, which is the whole thing being fixed here.
+    a cap the slider cannot land on exactly would leave the top of
+    the range doing nothing, which is the whole thing being fixed here.
+    A raw work_size pin owns the size instead - the slider then moves
+    nothing, and the cap reads 1.0 so its range stays honest.
     """
-    raw = min(1.0, WORK_MAX_W / max(1, st.width), WORK_MAX_H / max(1, st.height))
+    cfg = getattr(st, "cfg", None) or {}
+    if parse_work_size(cfg.get("work_size"), st.width, st.height) is not None:
+        return 1.0
+    dim, area = work_envelope(cfg)
+    w, h = max(1, int(st.width)), max(1, int(st.height))
+    raw = min(1.0, dim / w, dim / h, (area / (w * h)) ** 0.5)
     return max(0.35, int(raw / 0.05) * 0.05)
 
 

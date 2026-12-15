@@ -46,7 +46,7 @@ from protocol import (HEADER_FMT, IDLE_HOOK_INTERVAL, VIDEO_MAGIC,
                       has_idle_hook, idle_sleep, idle_tick, send_dda,
                       send_per_pass, send_resize, send_wgc)
 from settings_io import (THEME_NAMES, _work_size, cascade_passes, hotkey_labels,
-                         nr_verdict)
+                         nr_verdict, work_pixel_budget)
 from winapi import window_frame_rect
 
 
@@ -670,7 +670,9 @@ def rebuild_pipeline(st, note: str) -> None:
     # it (audit F3 - the restart storm the shortening exists to prevent).
     warmup = min(st.effective_warmup, RESTART_WARMUP)
     try:
-        st.shm = SharedFrameBuffer(st.width, st.height)
+        st.shm = SharedFrameBuffer(
+            st.width, st.height,
+            max_work_pixels=work_pixel_budget(st.cfg, st.width, st.height))
         require_compatibility(st)
         st.worker, st.worker_logs, st.reader, st.worker_stop = start_worker(
             st.params, st.work_w, st.work_h, warmup, full_w, full_h,
@@ -851,7 +853,7 @@ def switch_monitor(st, new_monitor: int | str) -> None:
     # monitor's - spilling onto the neighbour or clipping the panel.
     st.mon_w, st.mon_h = st.width, st.height
     st.work_w, st.work_h = _work_size(st.width, st.height, st.work_scale,
-                                      cascade_passes(st))
+                                      cascade_passes(st), cfg=st.cfg)
     # A monitor change IS a capture-source change, so the window target
     # goes with it. It used to survive: only leaving window mode cleared
     # it, so after a switch the program still held the handle of the old
@@ -1015,7 +1017,7 @@ def switch_window(st, hwnd: int, veil: bool = True) -> None:
         st.width, st.height = st.capture.resolution
         note = UI_STRINGS[st.lang]["win_mode_off"]
     st.work_w, st.work_h = _work_size(st.width, st.height, st.work_scale,
-                                       cascade_passes(st))
+                                       cascade_passes(st), cfg=st.cfg)
     st.follow_pos = None        # a fresh overlay starts at (0,0)
     st.follow_resize = None
     # The window size this pipeline was built for, as WE measure it. It is
@@ -1107,7 +1109,7 @@ def _reconfigure_live(st, aw: int, ah: int) -> bool:
     everything sized by the frame follows. False if RNSZ did not go through -
     the caller then takes the full rebuild."""
     new_w, new_h = _work_size(int(aw), int(ah), st.work_scale,
-                              cascade_passes(st))
+                              cascade_passes(st), cfg=st.cfg)
     new_full_w = int(aw) if (new_w != aw or new_h != ah) else 0
     new_full_h = int(ah) if (new_w != aw or new_h != ah) else 0
     try:
@@ -1387,7 +1389,7 @@ def follow_monitor(st) -> None:
     st.width, st.height = st.capture.resolution
     st.mon_w, st.mon_h = st.width, st.height
     st.work_w, st.work_h = _work_size(st.width, st.height, st.work_scale,
-                                       cascade_passes(st))
+                                       cascade_passes(st), cfg=st.cfg)
     # The new corner reaches the overlay now and the worker at its spawn
     # (NS_WINDOW_POS is read from the worker's own environment).
     from startup import _apply_monitor_env
@@ -1700,7 +1702,7 @@ def do_restart(st, new_scale: float, new_profile: str, new_params: dict,
         os.environ["NS_NR_SMALL"] = "1" if st.nr_small else "0"
         settings_io.save_menu_layout(st)
     new_w, new_h = _work_size(st.width, st.height, st.work_scale,
-                                       cascade_passes(st))
+                                       cascade_passes(st), cfg=st.cfg)
     new_full_w = st.width if (new_w != st.width or new_h != st.height) else 0
     new_full_h = st.height if (new_w != st.width or new_h != st.height) else 0
     print(f"[main] applying: profile {new_profile!r}, "

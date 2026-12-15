@@ -261,6 +261,7 @@ ABOUT = {
     "test_gpu_verdict_window.py": "the FPS counter and the GPU dot do not depend on how much the worker logged first (#204)",
     "test_ngx_result_names.py": "every NVSDK_NGX failure code the header defines is named in the log",
     "test_nr_small.py": "the reduced-resolution mode produces a real picture",
+    "test_work_envelope.py": "the work size is bounded by a configurable envelope, not a hardcoded 2560x1440 the model never had (card t_fca90348)",
     "test_out_shm.py": "the pixel channel through shared memory",
     "test_out_status.py": "0x00000000 is not an error, only 0xBAD00000 raises",
     "test_pixels_direct_out.py": "pixels written straight into the result section are the frame's own",
@@ -645,6 +646,7 @@ TEST_GROUPS = {
         "test_window_surround.py",
         "test_windows_page.py",
         "test_worker_reply.py",
+        "test_work_envelope.py",
         "test_zorder_decision_log.py",
     }),
     GROUP_WARP: frozenset({

@@ -34,7 +34,6 @@ from media_convert import (IMAGE_SUFFIXES, VIDEO_SUFFIXES, _AV_FORMATS,  # noqa:
                            _PIL_FORMATS, _as_rgba, classify,
                            default_output_path, processing_size)
 from paths import WORKER_EXE  # noqa: E402
-from protocol import WORK_MAX_H, WORK_MAX_W  # noqa: E402
 
 
 def main() -> int:
@@ -83,15 +82,21 @@ def main() -> int:
         if default_output_path(source, elsewhere).parent != elsewhere:
             failures.append("a chosen folder was ignored")
 
-    # 4. The work size obeys the same two rules as the live pipeline.
+    # 4. The work size obeys the same two rules as the live pipeline: never
+    # above the frame it came from, and inside the work envelope (card
+    # t_fca90348 - the wall-map of 2026-12-15 measured feature 18 clean up
+    # to 7680x2160; the old fixed 2560x1440 pair was the app's own guess,
+    # not a limit of the model).
+    from settings_io import work_envelope
+    env_dim, env_area = work_envelope({})
     for (w, h) in ((640, 360), (1920, 1080), (3840, 2160), (7680, 4320),
                    (1000, 1000), (65, 65)):
         for scale in (0.1, 0.5, 0.65, 1.0):
             ww, wh = processing_size(w, h, scale, True)
             if ww > w or wh > h:
                 failures.append(f"work {ww}x{wh} exceeds the frame {w}x{h}")
-            if ww > WORK_MAX_W or wh > WORK_MAX_H:
-                failures.append(f"work {ww}x{wh} is over the NGX cap at {w}x{h}")
+            if ww > env_dim or wh > env_dim or ww * wh > env_area:
+                failures.append(f"work {ww}x{wh} is over the envelope at {w}x{h}")
         # With Boost off the scale is inert: the network gets the whole frame
         # (capped), which is the measurement in TECHNICAL.md.
         off_low = processing_size(w, h, 0.1, False)

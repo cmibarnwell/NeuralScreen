@@ -128,7 +128,7 @@ def nr_passes_alert(st, passes: int) -> str:
     live = settings_io.cascade_passes(st)
     if live > 1:
         width, height = int(st.width), int(st.height)
-        if settings_io._work_size(width, height, st.work_scale, live) == (width, height):
+        if settings_io._work_size(width, height, st.work_scale, live, cfg=st.cfg) == (width, height):
             live = 1
     text = f"{strings['nr_passes']}: {passes}"
     if live != passes:

@@ -48,7 +48,7 @@ from paths import BASE_DIR
 from pipeline import require_compatibility, start_worker
 from protocol import SharedFrameBuffer, WorkerReader
 from recorder import VideoRecorder
-from settings_io import (APP_VERSION, THEME_NAMES, _work_size, cascade_passes,
+from settings_io import (APP_VERSION, THEME_NAMES, _work_size, cascade_passes, work_pixel_budget,
                          clean_per_pass, hotkey_labels,
                          load_config, load_presets, resolve_params,
                          restore_menu_extras)
@@ -765,7 +765,7 @@ def bring_up(st) -> None:
     # The worker and guides run at the work resolution (the NGX feature is
     # created from the header sizes; guides' assert requires them to match)
     st.work_w, st.work_h = _work_size(st.width, st.height, st.work_scale,
-                                      cascade_passes(st))
+                                      cascade_passes(st), cfg=st.cfg)
     # The v3 protocol (full_w/full_h) ONLY when work != full: at work==full
     # (scale 1.0) the worker crashes or hangs in upscale mode (verified in
     # isolation) - we use legacy full_w=0, as in D5V2.
@@ -773,7 +773,8 @@ def bring_up(st) -> None:
     full_h = st.height if (st.work_w != st.width or st.work_h != st.height) else 0
     # Shared memory for the input frame: its size does not depend on
     # work_scale (see SharedFrameBuffer), so it is created once per process.
-    st.shm = SharedFrameBuffer(st.width, st.height)
+    st.shm = SharedFrameBuffer(st.width, st.height,
+                                max_work_pixels=work_pixel_budget(st.cfg, st.width, st.height))
     # Which card this is and whether NR works on it. The model comes from
     # nvapi, picked by the name of the adapter the worker will really run
     # on (NVAPI's own order is not DXGI's - issue #81); the support verdict

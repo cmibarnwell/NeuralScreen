@@ -39,6 +39,19 @@ WORK_MAX_W = 2560
 
 WORK_MAX_H = 1440
 
+#: Wall-map 2026-12-15 (card t_fca90348): the 2560x1440 pair above is a
+#: conservative LEGACY constant, not an NVIDIA wall. Measured on an Ada card
+#: (RTX 4060 Ti, driver 616.56, the bundled 310.8.0 runtime) with the app's
+#: own probe machinery: feature 18 created AND evaluated at every size from
+#: 2560x720 up to 7680x2160 (16.59 MPix) - no hang, no refusal, near-linear
+#: cost. The "hangs at 4K" observation did not reproduce on this family.
+#: The envelope below is what the app allows by default: inside everything
+#: measured OK on Ada, with margin for slower cards. config.json widens,
+#: tightens or pins it per machine: work_dim_max, work_area_mpix, work_size.
+WORK_DIM_HARD_MAX = 8192        # absolute per-dimension ceiling (raw-input clamp)
+WORK_DIM_DEFAULT = 5120         # default per-dimension envelope
+WORK_AREA_DEFAULT_MPIX = 9.0    # default total-pixel envelope
+
 
 #: How many destination buffers read_out() rotates through, at most. A frame
 #: that comes back is handed on by REFERENCE and outlives the call: the
@@ -71,9 +84,17 @@ class SharedFrameBuffer:
     """
 
     def __init__(self, full_w: int, full_h: int,
-                 max_work_w: int = WORK_MAX_W, max_work_h: int = WORK_MAX_H):
+                 max_work_w: int = WORK_MAX_W, max_work_h: int = WORK_MAX_H,
+                 max_work_pixels: int | None = None):
         self.color_capacity = full_w * full_h * 4
-        self.motion_capacity = max_work_w * max_work_h * 4
+        # The motion region must cover the LARGEST work size the envelope can
+        # produce - any shape inside it - not just the legacy 2560x1440 pair.
+        # The envelope is an area budget, so the budget IS the capacity; the
+        # explicit WxH pair stays as a floor for callers that know better
+        # (the converter sizes its own work resolution). A widened envelope
+        # that overflowed this region would corrupt the worker's motion reads.
+        self.motion_capacity = max(
+            max_work_pixels or 0, max_work_w * max_work_h) * 4
         self.size = self.color_capacity + self.motion_capacity
         # The section name: ASCII, unique per process - the worker opens it
         # through OpenFileMappingA in the same Windows session.

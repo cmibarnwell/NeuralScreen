@@ -274,12 +274,14 @@ def audio_plan(codec_name: str, container_format: str) -> str:
 
 
 def processing_size(width: int, height: int, work_scale: float,
-                    nr_small: bool, nr_passes: int = 1) -> tuple[int, int]:
+                    nr_small: bool, nr_passes: int = 1,
+                    cfg: dict | None = None) -> tuple[int, int]:
     """The resolution the network runs at for a frame of this size.
 
     The same two rules the live pipeline obeys, for the same reasons: the
-    NGX cap is real (feature 18 goes silent above 2560x1440), and a work
-    size must never exceed the frame it came from. With Boost off the
+    work envelope bounds the size (settings_io.work_envelope - the wall-map
+    of 2026-12-15 measured feature 18 clean up to 7680x2160 on Ada), and a
+    work size must never exceed the frame it came from. With Boost off the
     network is handed the whole frame and the scale is inert - which is the
     measurement in TECHNICAL.md, not a decision made here - and no cascade
     runs, so the pass count does not size anything either
@@ -288,7 +290,7 @@ def processing_size(width: int, height: int, work_scale: float,
     from settings_io import _work_size
     if not nr_small:
         work_scale, nr_passes = 1.0, 1
-    return _work_size(width, height, float(work_scale), nr_passes)
+    return _work_size(width, height, float(work_scale), nr_passes, cfg=cfg)
 
 
 def flow_size(work_w: int, work_h: int) -> tuple[int, int]:
