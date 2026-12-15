@@ -675,6 +675,10 @@ _SETTINGS_KEYS = (
     # itself is a path and stays out, like the other two.
     "convert_dest", "convert_codec", "convert_quality",
     "convert_image_format", "convert_audio",
+    # The work envelope (card t_fca90348): a report about "Boost stops at
+    # X" is unanswerable without the envelope the machine ran under, and a
+    # raw work_size pin changes what every resolution number in it means.
+    "work_dim_max", "work_area_mpix", "work_size",
 )
 _MAX_SETTINGS_VALUE = 120
 

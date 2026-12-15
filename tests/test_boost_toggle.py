@@ -1,11 +1,19 @@
 """Boost: the switch carries the mode, the slider carries only the resolution.
 
-The network is capped at 2560x1440, and in the shipping mode it runs at the
-FULL frame size regardless of the work scale - the output frames come back
-bit-identical at every position of the resolution slider (measured on four
-real 4K frames, 12.09). Boost is what makes the work scale real: the network
-runs at the work size and its edit is composited back onto the native 1:1
-frame. On a 5070 Ti at 4K that is 16.0 ms against 5.0-7.3 ms, 45.7 -> 72.6 fps.
+The work size is bounded by the work envelope (settings_io.work_envelope -
+per-dimension cap + total-pixel cap, config.json), and in the shipping mode
+the network runs at the FULL frame size regardless of the work scale - the
+output frames come back bit-identical at every position of the resolution
+slider (measured on four real 4K frames, 12.09). Boost is what makes the
+work scale real: the network runs at the work size and its edit is
+composited back onto the native 1:1 frame. On a 5070 Ti at 4K that is
+16.0 ms against 5.0-7.3 ms, 45.7 -> 72.6 fps.
+
+The frame this test walks is 7680x2160 (32:9) - the shape that exposed the
+old fixed 2560x1440 clamp (card t_fca90348): under the envelope its
+per-dimension edge is reached at exactly the same 0.65 the old clamp used
+to top out at, so every ladder rule below is unchanged - only the sizes
+above it are now real.
 
 What this pins, without launching anything:
 
@@ -33,14 +41,18 @@ sys.path.insert(0, str(BASE / "app"))  # the modules live in app/
 import commands  # noqa: E402
 import pipeline  # noqa: E402
 
-CAP = 0.65          # a 4K screen: 2560x1440 is reached at 0.65
+CAP = 0.65          # a 32:9 screen (7680x2160): the envelope's 5120-per-
+                    # dimension edge is reached at 0.65 (5120/7680 = 0.667,
+                    # floored to the slider step - same number the old fixed
+                    # 2560x1440 clamp produced on this frame, for the same
+                    # reason: the width is the binding dimension)
 
 
 def _state(small: bool, scale: float):
     return types.SimpleNamespace(
         cfg={"profile": "Natural", "lang": "en"}, lang="en",
         params={"intensity": 1.0}, nr_small=small, work_scale=scale,
-        width=3840, height=2160, running=True,
+        width=7680, height=2160, running=True,
         tray_commands=queue.Queue(),
         display=types.SimpleNamespace(alert=lambda *a, **kw: None))
 
