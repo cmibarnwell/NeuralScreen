@@ -147,6 +147,7 @@ import startup
 import settings_io
 import pipeline
 import pointer
+import worker_watchdog
 from overload import OverloadWatch
 from pacing import FramePacer, FrameRateMeter
 # The restart cooldown is the loop's business too: it is what the
@@ -1496,6 +1497,20 @@ def main() -> int:
                 # for the driver, and on an unofficial card stop after one.
                 if gpu_recovery.device_was_reset(st.worker_logs) and _after_device_reset(st):
                     continue
+                # The heartbeat accounting (12-15 fix, leg 2): the silence in
+                # seconds is N missed heartbeat slots, and a worker that is
+                # still ALIVE after it is wedged, not dead. The restart below
+                # tries to reap it; if terminate() and kill() both fail,
+                # restart_worker raises WorkerUnreapedError instead of piling
+                # a second worker onto the wedged GPU, and this branch's own
+                # handler stands down: NR OFF, overlay hidden, veil down.
+                _silence = time.monotonic() - getattr(
+                    st.reader, "last_reply_at", time.monotonic())
+                _wedged = st.worker.poll() is None
+                _missed = worker_watchdog.missed_heartbeats(_silence)
+                print(f"[main] worker silent for {_silence:.1f}s "
+                      f"({_missed} missed heartbeat{'s' if _missed != 1 else ''})"
+                      f"{' - ALIVE: wedged, not dead' if _wedged else ' - process gone'}")
                 st.consecutive_restarts += 1
                 if st.consecutive_restarts >= MAX_CONSECUTIVE_RESTARTS:
                     print(f"[main] worker silent/dying {st.consecutive_restarts} times in a row - NR OFF")

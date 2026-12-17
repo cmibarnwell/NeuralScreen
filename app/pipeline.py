@@ -361,7 +361,19 @@ def restart_worker(worker: subprocess.Popen, params: dict, width: int, height: i
     it runs on the main thread, and two seconds of nothing pumped is most of
     the way to Windows calling the window Not Responding (#135).
     """
-    shutdown_worker(worker, stop)
+    reaped = shutdown_worker(worker, stop)
+    if not reaped:
+        # The 12-15 wedge, leg 2: the old worker survived terminate() and
+        # kill() and still owns the GPU. Mark it so a later shutdown_worker
+        # (the stand-down path runs it again) does not burn the 20 s cascade
+        # a second time, and raise: every caller is wrapped into _stand_down
+        # (NR OFF, overlay hidden, veil down).
+        worker._ns_unreaped = True
+        raise WorkerUnreapedError(
+            "the worker did not die - terminate() and kill() both failed; "
+            "starting a second worker on its GPU would pile processes onto a "
+            "wedged device. Standing down instead (NR OFF); the worker-side "
+            "stall watchdog ends it from the inside.")
     idle_sleep(2.0)
     return start_worker(params, width, height, warmup, full_w, full_h, shm)
 
@@ -387,7 +399,7 @@ def _wait_exit(worker: subprocess.Popen, timeout: float):
             idle_tick()
 
 
-def shutdown_worker(worker: subprocess.Popen, stop: threading.Event | None = None) -> None:
+def shutdown_worker(worker: subprocess.Popen, stop: threading.Event | None = None) -> bool:
     """Graceful shutdown: close stdin (EOF -> the worker exits with code 0), wait 10 s.
 
     stop is the finish event for _drain_stderr (from start_worker). It is set
@@ -398,10 +410,20 @@ def shutdown_worker(worker: subprocess.Popen, stop: threading.Event | None = Non
     was killed. The drain still cannot hang: the process's exit is the EOF
     that ends its readline().
     """
+    if getattr(worker, "_ns_unreaped", False):
+        # restart_worker already ran this cascade and failed: terminate()
+        # and kill() left the worker standing (an uninterruptible D3D/NGX
+        # wait ignores them). Waiting it again would burn 20 s on a wait
+        # that cannot succeed - the worker-side stall watchdog owns the
+        # picture from here, and the caller stands down (NR OFF, overlay
+        # hidden).
+        if stop is not None:
+            stop.set()
+        return False
     if worker.poll() is not None:
         if stop is not None:
             stop.set()
-        return
+        return True
     try:
         if worker.stdin and not worker.stdin.closed:
             worker.stdin.close()
@@ -410,18 +432,25 @@ def shutdown_worker(worker: subprocess.Popen, stop: threading.Event | None = Non
     try:
         code = _wait_exit(worker, 10)
         print(f"[main] worker exited cleanly (code {code})")
+        return True
     except subprocess.TimeoutExpired:
         print("[main] worker did not exit within 10 s - forcing termination")
         worker.terminate()
         try:
             _wait_exit(worker, 5)
+            return True
         except subprocess.TimeoutExpired:
             worker.kill()
             try:
                 _wait_exit(worker, 5)
+                return True
             except subprocess.TimeoutExpired:
                 print("[main] worker could not be reaped after kill",
                       file=sys.stderr)
+                # The 12-15 wedge, leg 2: the process is still standing.
+                # restart_worker reads this False and refuses to start a
+                # second worker beside it (WorkerUnreapedError).
+                return False
     finally:
         if stop is not None:
             stop.set()
@@ -545,6 +574,19 @@ MAX_CONSECUTIVE_RESTARTS = 3
 # after this backoff instead of leaving NR off until the user presses Num1.
 # A hard failure (0xBAD00001) never auto-revives.
 AUTO_REVIVE_BACKOFF = 30.0  # seconds
+
+
+class WorkerUnreapedError(RuntimeError):
+    """The worker survived terminate() AND kill() - it cannot be replaced in place.
+
+    The signature of an uninterruptible D3D/NGX wait (the 12-15 wedge):
+    Stop-Process and taskkill leave the process standing, it still owns
+    the GPU and its topmost picture, and a second worker started beside it
+    hangs or kills the device (the restart_worker docstring's own warning).
+    Raised by restart_worker instead of piling on; every caller is wrapped
+    into _stand_down: NR OFF, overlay hidden, veil down - the hang degrades
+    to 'the overlay disappears', never 'the desktop locks'.
+    """
 
 
 def teardown_pipeline(st) -> None:

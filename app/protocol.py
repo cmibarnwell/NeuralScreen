@@ -1064,6 +1064,13 @@ class WorkerReader:
         #: When replies marked OUT_STATUS_FRESH arrived (the last few seconds):
         #: the source's own frame rate, for FG matched to the display.
         self.fresh_times: collections.deque = collections.deque(maxlen=1024)
+        # The heartbeat (12-15 fix, leg 2): stamped on every reply the client
+        # consumes - a frame in recv(), an ack in _wait(). The launcher's
+        # silence accounting (worker_watchdog) reads its age; a worker that
+        # stops replying is wedged or dead, and the age says which for how
+        # long. Initialized here so a worker that never answers has an age
+        # measured from its birth, not from an attribute error.
+        self.last_reply_at = time.monotonic()
         # The pixels arrive through it once the OUTS channel is agreed.
         self._shm = shm
         self._queue: queue.Queue = queue.Queue()
@@ -1315,6 +1322,9 @@ class WorkerReader:
                     # The late answer to a command whose wait already gave up.
                     self._orphans[tag] -= 1
                     continue
+                # The worker answered: the heartbeat is fresh (leg 2 of the
+                # 12-15 fix - worker_watchdog reads this age).
+                self.last_reply_at = time.monotonic()
                 return payload
             if keep_frames and isinstance(got, int):
                 self._frames.append((got, payload))
@@ -1433,6 +1443,11 @@ class WorkerReader:
                     got_index, payload = self._queue.get(timeout=idle.slice(remaining))
                 except queue.Empty:
                     continue  # the loop raises TimeoutError itself once the deadline passes
+            # The worker answered: the heartbeat is fresh (leg 2 of the 12-15
+            # fix - worker_watchdog reads this age). Stamped before the index
+            # check: even a reply for an index main no longer waits for proves
+            # the worker is alive.
+            self.last_reply_at = time.monotonic()
             if got_index is None:
                 raise self._death(payload)
             if got_index == index:

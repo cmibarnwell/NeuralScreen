@@ -490,6 +490,28 @@ ends the process from the hotkey thread, and the worker follows through its
 job object. A quit the loop did take shuts down in order, however long a
 recording takes to finish.
 
+**A stalled worker.** The mirror image of the case above (the 12-15 desktop
+lockup): a worker whose render loop stopped inside one message - an NGX
+evaluate, a present, an `RNSZ` rebuild racing a live FG pass - left its
+topmost picture frozen over the desktop while the client, alive and
+watching, could only restart around it. Two mechanisms close it. Inside the
+worker, the main loop stamps a phase and a beat around every message (phase
+1 while it processes one, phase 0 while it waits for the next - where a
+healthy worker lives, and where a silent client leaves it too, so the two
+cases are never confused); a thread independent of the loop hides the
+picture when phase 1 runs past `NS_WORKER_STALL_MS` (15 s default) and ends
+the worker past `NS_WORKER_STALL_KILL_MS` (60 s) - a hang degrades to "the
+overlay disappears", and a loop that recovers gets the picture back after
+the next Present. On the client, the silence the frame loop measures is
+counted in missed heartbeat slots (`app/worker_watchdog.py`), and a worker
+that survives `terminate()` and `kill()` - the signature of an
+uninterruptible D3D/NGX wait - is not restarted beside: `restart_worker`
+raises instead of piling a second worker onto the wedged GPU, and the
+caller stands down (NR OFF, overlay hidden, veil down). The race itself is
+fixed at the source: the `RNSZ` handler stops the FG presenter before it
+releases the feature and the textures, so a Boost rung change mid-frame
+waits for the pipeline instead of racing it.
+
 **NR OFF.** With FG off and no recording or pending screenshot, the lifecycle
 closes DDA/WGC and presentation, sends no `FRM1` packets and hides the output;
 the worker stays warm but capture, motion, Evaluate and Present counters stop.

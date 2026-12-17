@@ -2506,6 +2506,20 @@ static std::atomic<bool>          g_present_reshow{false};
 // NS_CLIENT_WATCHDOG_MS pins the wait (the tests).
 static std::atomic<ULONGLONG>     g_client_last_msg{0};
 static std::atomic<bool>          g_watchdog_hidden{false};
+// The render-loop heartbeat (12-15 desktop-lockup incident, leg 2). The main
+// loop marks its phase around every message: 1 while it processes one (the
+// NGX evaluate, the present, an RNSZ rebuild), 0 while it waits for the next
+// message - where a healthy worker spends most of its life, and where a
+// silent CLIENT (not a wedged worker) also leaves it. The watchdog thread
+// watches the pair: a loop stuck in phase 1 past the budget is a worker that
+// has stopped working, and its topmost picture must not stay on screen as a
+// frozen window while that happens. NS_WORKER_STALL_MS pins the hide budget,
+// NS_WORKER_STALL_KILL_MS the self-terminate budget (the tests). Both sit
+// above the client-silence watchdog (10 s), which owns the "client stopped
+// talking" case and hides the same window.
+static std::atomic<int>           g_loop_phase{0};
+static std::atomic<ULONGLONG>     g_loop_beat{0};
+static std::atomic<bool>          g_stall_hidden{false};
 static RECT                       g_present_follow = {};   // where the target window was last seen
 // Defined here rather than with the capture code below: the present window
 // has to know whether one window is being captured, and which one, and this
@@ -7704,23 +7718,87 @@ static int RunVideo()
             DWORD silent_ms = 10000;
             if (GetEnvironmentVariableA("NS_CLIENT_WATCHDOG_MS", buf, sizeof(buf)) > 0)
                 silent_ms = (std::max)(200ul, strtoul(buf, nullptr, 10));
-            std::thread([silent_ms] {
+            // The render-loop stall budgets (12-15 fix, leg 2): hide the
+            // picture when the main loop has been stuck in phase 1 this long,
+            // end the worker when it has been stuck twice as long again. Both
+            // sit above the client-silence watchdog above (10 s), which owns
+            // the "client stopped talking" case and hides the same window;
+            // the frame loop's own budgets (5 s recv, 20 s RACK) are far
+            // below, so by the time the stall watchdog fires the client has
+            // already declared the worker dead and is standing down.
+            DWORD stall_ms = 15000;
+            if (GetEnvironmentVariableA("NS_WORKER_STALL_MS", buf, sizeof(buf)) > 0)
+                stall_ms = (std::max)(1000ul, strtoul(buf, nullptr, 10));
+            DWORD stall_kill_ms = 60000;
+            if (GetEnvironmentVariableA("NS_WORKER_STALL_KILL_MS", buf, sizeof(buf)) > 0)
+                stall_kill_ms = (std::max)(stall_ms, strtoul(buf, nullptr, 10));
+            std::thread([silent_ms, stall_ms, stall_kill_ms] {
                 for (;;)
                 {
                     Sleep(200);
                     const ULONGLONG last = g_client_last_msg.load();
                     const HWND hwnd = g_present_hwnd;
-                    if (last == 0 || hwnd == nullptr || g_watchdog_hidden.load()) continue;
-                    if (GetTickCount64() - last < silent_ms || !IsWindowVisible(hwnd)) continue;
-                    // The flag first: a message arriving from here on finds
-                    // it and asks for the picture back. The hide itself is a
-                    // plain ShowWindow - sent to the window's thread and done
-                    // before it returns, so a show the frame thread asks for
-                    // afterwards cannot be overtaken by a queued hide.
-                    g_watchdog_hidden = true;
-                    ShowWindow(hwnd, SW_HIDE);
-                    Log("[present] the client has been silent for %lu ms - the picture is "
-                        "hidden until it speaks again", silent_ms);
+                    if (last != 0 && hwnd != nullptr && !g_watchdog_hidden.load()
+                        && GetTickCount64() - last >= silent_ms && IsWindowVisible(hwnd))
+                    {
+                        // The flag first: a message arriving from here on finds
+                        // it and asks for the picture back. The hide itself is a
+                        // plain ShowWindow - sent to the window's thread and done
+                        // before it returns, so a show the frame thread asks for
+                        // afterwards cannot be overtaken by a queued hide.
+                        g_watchdog_hidden = true;
+                        ShowWindow(hwnd, SW_HIDE);
+                        Log("[present] the client has been silent for %lu ms - the picture is "
+                            "hidden until it speaks again", silent_ms);
+                    }
+                    // The render-loop stall (12-15 fix, leg 2): phase 1 means
+                    // the main loop is inside one message - an NGX evaluate, a
+                    // present, an RNSZ rebuild - and the beat says since when.
+                    // A loop stuck there past the budget is a worker that has
+                    // stopped working (the 12-15 wedge: an uninterruptible
+                    // D3D/NGX wait); its topmost picture must not stay on
+                    // screen as a frozen window. Phase 0 - waiting for the
+                    // next message - is where a healthy worker lives, and
+                    // where a silent client leaves it too: never a stall.
+                    // This thread is independent of the wedged main loop, and
+                    // the picture window's own thread keeps pumping, so the
+                    // hide is processed even while the loop is wedged.
+                    const int phase = g_loop_phase.load();
+                    const ULONGLONG beat = g_loop_beat.load();
+                    if (phase == 1 && beat != 0)
+                    {
+                        const ULONGLONG stuck = GetTickCount64() - beat;
+                        if (stuck >= stall_kill_ms)
+                        {
+                            // Four times the hide budget of a loop that never
+                            // came back: end the worker. TerminateProcess
+                            // reaps every thread that can be reaped; the
+                            // picture window dies with the process, and the
+                            // client's job object (KILL_ON_JOB_CLOSE) keeps
+                            // its own exit from orphaning what is left. A
+                            // thread in an uninterruptible driver wait
+                            // survives any userspace kill - the documented
+                            // residual - but by here the serialization fix
+                            // (RNSZ stops the FG presenter before it releases)
+                            // means this budget is only met by a driver-level
+                            // wedge, and the client has long since stood down
+                            // (NR OFF, overlay hidden) around it.
+                            Log("[present] the render loop has been stuck for %llu ms - "
+                                "ending the worker (stall-kill budget; the overlay goes "
+                                "with it)", stuck);
+                            TerminateProcess(GetCurrentProcess(), 42);
+                            for (;;) Sleep(1000);   // the call above does not always return
+                        }
+                        else if (stuck >= stall_ms && hwnd != nullptr
+                                 && IsWindowVisible(hwnd) && !g_stall_hidden.load())
+                        {
+                            g_stall_hidden = true;
+                            ShowWindow(hwnd, SW_HIDE);
+                            Log("[present] the render loop has been silent for %llu ms - "
+                                "the picture is hidden (worker-stall watchdog; it comes "
+                                "back if the loop recovers)", stuck);
+                        }
+                    }
                 }
             }).detach();
         });
@@ -7742,9 +7820,30 @@ static int RunVideo()
         VideoOutCmd oc = {};
         const BYTE *color_ptr = nullptr;
         const BYTE *mv_ptr = nullptr;
+        // Waiting for the next message: a healthy worker spends most of its
+        // life here, and a silent client leaves it here too - the
+        // client-silence watchdog owns that case, so the stall watchdog
+        // (which only fires on phase 1) never confuses the two.
+        g_loop_phase = 0;
+        g_loop_beat = GetTickCount64();
         const int msg = ReadVideoMessage(v, fh, color, mv, rc, sc, wc, mc, dc, gc,
                                          oc, &color_ptr, &mv_ptr);
         g_client_last_msg = GetTickCount64();
+        // An iteration is now in progress: the beat says since when, for the
+        // stall watchdog above (12-15 fix, leg 2).
+        g_loop_phase = 1;
+        g_loop_beat = GetTickCount64();
+        if (g_stall_hidden.exchange(false))
+        {
+            // The loop is alive again after a stall-hide: the picture comes
+            // back the ordinary way, after the next Present - never with a
+            // frame from before the silence (the same contract the
+            // client-silence hide below carries).
+            g_present_shown = false;
+            if (!g_wgc_active) g_present_reshow = true;
+            Log("[present] the render loop is alive again - the picture comes "
+                "back after the next frame");
+        }
         if (g_watchdog_hidden.exchange(false))
         {
             // Back the ordinary way: shown after the next Present, below the
@@ -7896,6 +7995,21 @@ static int RunVideo()
             }
             Log("[video] RNSZ: work %ux%u -> %ux%u (full %ux%u), warmup=%u",
                 v.w, v.hgt, rc.width, rc.height, rc.full_w, rc.full_h, rc.warmup);
+            // 0. Stop the FG presenter BEFORE any resource is released
+            //    (12-15 desktop-lockup incident, leg 1 - the serialization).
+            //    The presenter runs on its own thread and its slots hold
+            //    references to the producer's textures; releasing them under
+            //    a live presenter is the hot-resize wedge: the driver waits
+            //    uninterruptibly on a resource that no longer exists, the
+            //    process cannot be killed out of it, and its topmost picture
+            //    holds the desktop input with it. Stopping here serialises
+            //    the resize against the live NR/FG passes: the presenter is
+            //    joined (bounded waits - see StopFgPresentation), its pending
+            //    presents retire, and EnsureFg rebuilds the presenter at the
+            //    new size on the next frame (its size check catches the
+            //    change). A Boost rung change mid-frame therefore WAITS for
+            //    the pipeline instead of racing it - the 12-15 repro path.
+            StopFgPresentation();
             // 1. Drain the GPU: the old feature must be idle before release.
             // Continuing after this wait failed used to release the feature
             // and textures while the queue could still reference them.

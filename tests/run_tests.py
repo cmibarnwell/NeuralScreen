@@ -397,6 +397,7 @@ TEST_GROUPS = {
         "test_screenshot_clean.py",
         "test_lifecycle_containment.py",
         "test_worker_startup_hang.py",
+        "test_hotresize_deadlock.py",
         "test_wait_pumps.py",
         "test_rebuild_mid_iteration.py",
         "test_recv_after_command.py",
